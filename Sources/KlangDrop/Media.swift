@@ -23,12 +23,29 @@ enum Media {
 
     static func isAudio(_ url: URL) -> Bool { audioExtensions.contains(url.pathExtension.lowercased()) }
 
-    /// Audio files among dropped files and folders (folders are walked), without duplicates.
-    static func expand(_ urls: [URL]) -> [URL] {
-        var out: [URL] = []
-        var seen = Set<String>()
-        func add(_ u: URL) {
-            if isAudio(u), seen.insert(u.standardizedFileURL.path).inserted { out.append(u.standardizedFileURL) }
+    /// Something to play: a file, or a track of a CUE image inside one.
+    struct Entry: Sendable {
+        let url: URL
+        var segment: Segment?
+        var cueTrack: CueSheet.Track?
+        var cueAlbum = ""
+        var cuePerformer = ""
+    }
+
+    /// What to play among dropped files and folders (folders are walked), without duplicates.
+    /// A CUE image becomes its tracks instead of one long file.
+    static func expand(_ urls: [URL]) -> [Entry] {
+        var audio: [URL] = []
+        var cues: [(cue: URL, only: URL?)] = []   // only: a dropped file, the CUE used just for it
+        var seenAudio = Set<String>()
+        var seenCue = Set<String>()
+        func addAudio(_ u: URL) {
+            if isAudio(u), seenAudio.insert(u.standardizedFileURL.path).inserted { audio.append(u.standardizedFileURL) }
+        }
+        func addCue(_ u: URL, only: URL? = nil) {
+            if u.pathExtension.lowercased() == "cue", seenCue.insert(u.standardizedFileURL.path + (only?.path ?? "")).inserted {
+                cues.append((u.standardizedFileURL, only))
+            }
         }
         for u in urls {
             var dir: ObjCBool = false
@@ -36,23 +53,65 @@ enum Media {
             if dir.boolValue {
                 let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.isRegularFileKey],
                                                        options: [.skipsHiddenFiles, .skipsPackageDescendants])
-                while let f = e?.nextObject() as? URL { add(f) }
-            } else {
-                add(u)
+                while let f = e?.nextObject() as? URL { addAudio(f); addCue(f) }
+            } else if u.pathExtension.lowercased() == "cue" {
+                addCue(u)
+            } else if isAudio(u) {
+                addAudio(u)
+                // A single image dropped without its CUE: the CUE next to it still splits it.
+                let siblings = (try? FileManager.default.contentsOfDirectory(at: u.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+                for c in siblings { addCue(c, only: u.standardizedFileURL) }
             }
+        }
+        var out: [Entry] = []
+        var covered = Set<String>()
+        var seen = Set<String>()
+        for (cue, only) in cues {
+            guard let sheet = CueSheet.read(cue) else { continue }
+            for e in sheet.entries(near: cue) where only == nil || e.url.path == only!.path {
+                covered.insert(e.url.path)
+                guard seen.insert(e.url.path + e.segment.key).inserted else { continue }
+                out.append(Entry(url: e.url, segment: e.segment, cueTrack: e.track, cueAlbum: sheet.title, cuePerformer: sheet.performer))
+                if !seenAudio.contains(e.url.path) { seenAudio.insert(e.url.path) }
+            }
+        }
+        for u in audio where !covered.contains(u.path) && seen.insert(u.path).inserted {
+            out.append(Entry(url: u))
         }
         return out
     }
 
-    /// Album order: by folder, then disc and track number from the tags, then file name.
+    /// A CUE track's info: the image's tags and length, the CUE's names and numbers.
+    static func info(for e: Entry, file: TrackInfo) -> TrackInfo {
+        guard let seg = e.segment, let t = e.cueTrack else { return file }
+        var i = file
+        i.title = t.title.isEmpty ? "Трек \(t.number)" : t.title
+        let performer = t.performer.isEmpty ? e.cuePerformer : t.performer
+        if !performer.isEmpty { i.artist = performer }
+        if !e.cueAlbum.isEmpty { i.album = e.cueAlbum }
+        i.number = t.number
+        i.disc = nil
+        i.duration = max(0, (seg.end ?? file.duration) - seg.start)
+        return i
+    }
+
+    /// Album order: by folder, then disc and track number from the tags, then file name and
+    /// position in the file (CUE tracks).
     static func ordered(_ files: [(url: URL, info: TrackInfo)]) -> [(url: URL, info: TrackInfo)] {
-        files.sorted { a, b in
-            let fa = a.url.deletingLastPathComponent().path, fb = b.url.deletingLastPathComponent().path
-            if fa != fb { return fa.localizedStandardCompare(fb) == .orderedAscending }
-            if (a.info.disc ?? 1) != (b.info.disc ?? 1) { return (a.info.disc ?? 1) < (b.info.disc ?? 1) }
-            if let na = a.info.number, let nb = b.info.number, na != nb { return na < nb }
-            return a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent) == .orderedAscending
-        }
+        files.sorted { before($0.url, $0.info, nil, $1.url, $1.info, nil) }
+    }
+
+    static func ordered(_ items: [Item]) -> [Item] {
+        items.sorted { before($0.url, $0.info, $0.segment, $1.url, $1.info, $1.segment) }
+    }
+
+    private static func before(_ ua: URL, _ a: TrackInfo, _ sa: Segment?, _ ub: URL, _ b: TrackInfo, _ sb: Segment?) -> Bool {
+        let fa = ua.deletingLastPathComponent().path, fb = ub.deletingLastPathComponent().path
+        if fa != fb { return fa.localizedStandardCompare(fb) == .orderedAscending }
+        if (a.disc ?? 1) != (b.disc ?? 1) { return (a.disc ?? 1) < (b.disc ?? 1) }
+        if let na = a.number, let nb = b.number, na != nb { return na < nb }
+        if ua.path != ub.path { return ua.lastPathComponent.localizedStandardCompare(ub.lastPathComponent) == .orderedAscending }
+        return (sa?.start ?? 0) < (sb?.start ?? 0)
     }
 
     /// A title from a file name: "03 - Song.flac", "03. Song", "1-03 Song" → "Song".
@@ -159,5 +218,71 @@ enum Media {
             return out
         }
         return nil
+    }
+
+    // MARK: Covers from the internet
+
+    /// "The Album (Remastered)" → "album": to compare names across services.
+    static func key(_ s: String) -> String {
+        var t = s.lowercased()
+            .replacingOccurrences(of: #"[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&", with: "and")
+        t = String(t.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(Character.init))
+        for prefix in ["the", "a"] where t.hasPrefix(prefix) && t.count > prefix.count + 3 { t.removeFirst(prefix.count) }
+        return t
+    }
+
+    /// A cover from iTunes or Deezer when the album has none, only if artist and title match exactly
+    /// (a wrong picture is worse than none). Kept in the cache, so it's looked up once.
+    static func onlineCover(artist: String, album: String) async -> URL? {
+        guard !artist.isEmpty, !album.isEmpty else { return nil }
+        let out = cacheDir.appendingPathComponent("cover-online-" + hash(key(artist) + "|" + key(album)) + ".jpg")
+        let none = out.appendingPathExtension("none")
+        if FileManager.default.fileExists(atPath: out.path) { return out }
+        if FileManager.default.fileExists(atPath: none.path) { return nil }
+        let title = album.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
+        let term = artist + " " + title
+        async let it = itunes(term)
+        async let dz = deezer(term)
+        let found = (await it) + (await dz)
+        guard let hit = found.first(where: { key($0.artist) == key(artist) && key($0.album) == key(album) }),
+              let (data, resp) = try? await URLSession.shared.data(from: hit.url),
+              (resp as? HTTPURLResponse)?.statusCode == 200, data.count > 1000 else {
+            // Found nothing that matches: don't ask again for this album (unless the network failed).
+            if !found.isEmpty { FileManager.default.createFile(atPath: none.path, contents: nil) }
+            return nil
+        }
+        try? data.write(to: out, options: .atomic)
+        return FileManager.default.fileExists(atPath: out.path) ? out : nil
+    }
+
+    private struct Found { let artist: String; let album: String; let url: URL }
+
+    private static func json(_ url: URL) async -> [String: Any]? {
+        var r = URLRequest(url: url, timeoutInterval: 8)
+        r.setValue("KlangDrop (https://github.com/satsura/klang-drop)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: r), (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func itunes(_ term: String) async -> [Found] {
+        var c = URLComponents(string: "https://itunes.apple.com/search")!
+        c.queryItems = [.init(name: "term", value: term), .init(name: "entity", value: "album"), .init(name: "limit", value: "8")]
+        let list = await json(c.url!)?["results"] as? [[String: Any]] ?? []
+        return list.compactMap { a in
+            guard let small = a["artworkUrl100"] as? String,
+                  let url = URL(string: small.replacingOccurrences(of: "100x100bb", with: "1000x1000bb")) else { return nil }
+            return Found(artist: a["artistName"] as? String ?? "", album: a["collectionName"] as? String ?? "", url: url)
+        }
+    }
+
+    private static func deezer(_ term: String) async -> [Found] {
+        var c = URLComponents(string: "https://api.deezer.com/search/album")!
+        c.queryItems = [.init(name: "q", value: term), .init(name: "limit", value: "8")]
+        let list = await json(c.url!)?["data"] as? [[String: Any]] ?? []
+        return list.compactMap { a in
+            guard let url = (a["cover_xl"] as? String).flatMap(URL.init(string:)) else { return nil }
+            return Found(artist: (a["artist"] as? [String: Any])?["name"] as? String ?? "", album: a["title"] as? String ?? "", url: url)
+        }
     }
 }

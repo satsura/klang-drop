@@ -246,3 +246,109 @@ final class ArtTests: XCTestCase {
         XCTAssertEqual(min(h, 1 - h), 0, accuracy: 0.02, "keeps the hue (red: 0 or 1)")
     }
 }
+
+final class CueTests: XCTestCase {
+    let sheet = """
+    REM GENRE Rock
+    PERFORMER "Кино"
+    TITLE "Группа крови"
+    FILE "Kino - Gruppa krovi.wav" WAVE
+      TRACK 01 AUDIO
+        TITLE "Группа крови"
+        INDEX 01 00:00:00
+      TRACK 02 AUDIO
+        TITLE "Закрой за мной дверь, я ухожу"
+        PERFORMER "Кино"
+        INDEX 00 04:44:10
+        INDEX 01 04:46:37
+    """
+
+    func testParse() throws {
+        let c = try XCTUnwrap(CueSheet.parse(sheet))
+        XCTAssertEqual(c.title, "Группа крови")
+        XCTAssertEqual(c.performer, "Кино")
+        XCTAssertEqual(c.tracks.count, 2)
+        XCTAssertEqual(c.tracks[1].title, "Закрой за мной дверь, я ухожу")
+        XCTAssertEqual(c.tracks[1].file, "Kino - Gruppa krovi.wav")
+        XCTAssertEqual(c.tracks[1].start, 4 * 60 + 46 + 37.0 / 75, accuracy: 0.001, "INDEX 01, not 00")
+    }
+
+    func testFileNameWithoutQuotes() throws {
+        let c = try XCTUnwrap(CueSheet.parse("FILE album name.flac WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 01:00:00"))
+        XCTAssertEqual(c.tracks[0].file, "album name.flac")
+    }
+
+    /// A Windows-1251 CUE next to "album.flac" though it says ".wav"; the image becomes its tracks.
+    func testImageInFolder() async throws {
+        try XCTSkipIf(Tools.ffmpeg == nil, "needs ffmpeg")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("klangdrop-cue-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let flac = dir.appendingPathComponent("Kino - Gruppa krovi.flac")
+        let ok = await KlangDrop.run(Tools.ffmpeg!, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=6", "-ac", "2", flac.path])
+        XCTAssertTrue(ok)
+        let short = sheet.replacingOccurrences(of: "04:44:10", with: "00:02:00").replacingOccurrences(of: "04:46:37", with: "00:02:00")
+        let cp1251 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.windowsCyrillic.rawValue)))
+        try XCTUnwrap(short.data(using: cp1251)).write(to: dir.appendingPathComponent("Kino.cue"))
+
+        let entries = Media.expand([dir])
+        XCTAssertEqual(entries.count, 2, "two tracks, not one long file")
+        XCTAssertEqual(entries[1].cueTrack?.title, "Закрой за мной дверь, я ухожу", "read as Windows-1251")
+        XCTAssertEqual(entries[1].segment?.start ?? 0, 2, accuracy: 0.01)
+        XCTAssertNil(entries[1].segment?.end, "the last track runs to the end")
+        // The image dropped on its own is split too.
+        XCTAssertEqual(Media.expand([flac]).count, 2)
+
+        let file = await Media.probe(flac)
+        let info = Media.info(for: entries[0], file: file)
+        XCTAssertEqual(info.title, "Группа крови")
+        XCTAssertEqual(info.artist, "Кино")
+        XCTAssertEqual(info.duration, 2, accuracy: 0.01)
+
+        // Converted, only its part.
+        let p = try await Converter.shared.prepare(flac, segment: entries[1].segment, info: Media.info(for: entries[1], file: file),
+                                                   albumKey: "cue", sinks: ["audio/mpeg", "audio/mp4"], level: true)
+        let out = await Media.probe(p.file)
+        XCTAssertEqual(out.codec, "aac")
+        XCTAssertEqual(out.duration, 4, accuracy: 0.2)
+        try? FileManager.default.removeItem(at: p.file)
+        // On a FLAC speaker too (a part can't go as it is).
+        let f = try await Converter.shared.prepare(flac, segment: entries[0].segment, info: info,
+                                                   albumKey: "cue", sinks: ["audio/flac", "audio/mpeg"], level: true)
+        let fo = await Media.probe(f.file)
+        XCTAssertEqual(fo.codec, "flac")
+        XCTAssertEqual(fo.duration, 2, accuracy: 0.1)
+        try? FileManager.default.removeItem(at: f.file)
+    }
+
+    /// Separate files listed in a CUE stay separate files.
+    func testCueForSeparateFiles() async throws {
+        try XCTSkipIf(Tools.ffmpeg == nil, "needs ffmpeg")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("klangdrop-cue2-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for n in ["01.flac", "02.flac"] {
+            _ = await KlangDrop.run(Tools.ffmpeg!, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", dir.appendingPathComponent(n).path])
+        }
+        try "FILE \"01.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\nFILE \"02.flac\" WAVE\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n"
+            .write(to: dir.appendingPathComponent("a.cue"), atomically: true, encoding: .utf8)
+        let e = Media.expand([dir])
+        XCTAssertEqual(e.count, 2)
+        XCTAssertTrue(e.allSatisfy { $0.segment == nil })
+    }
+}
+
+final class LyricsTests: XCTestCase {
+    func testLRC() {
+        let l = Lyrics(lines: Lyrics.parseLRC("[00:01.00]Раз\n[00:05.50][01:00.00]Два\n[00:10.00]Три"), plain: nil)
+        XCTAssertEqual(l.lines.map(\.text), ["Раз", "Два", "Три", "Два"])
+        XCTAssertNil(l.current(at: 0.2))
+        XCTAssertEqual(l.current(at: 6), 1)
+        XCTAssertEqual(l.current(at: 61), 3)
+    }
+
+    func testCoverKey() {
+        XCTAssertEqual(Media.key("The Wall (Remastered)"), Media.key("the wall"))
+        XCTAssertEqual(Media.key("Simon & Garfunkel"), Media.key("Simon and Garfunkel"))
+    }
+}

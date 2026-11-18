@@ -6,11 +6,15 @@ struct Item: Identifiable, Equatable {
     enum Status: Equatable { case waiting, converting, ready, failed(String) }
     let id = UUID()
     let url: URL
+    /// A track of a CUE image: this part of the file.
+    var segment: Segment?
     var info: TrackInfo
     var cover: URL?
     var status: Status = .waiting
 
     var albumKey: String { url.deletingLastPathComponent().path + "|" + info.album }
+    /// The music this item is: the file, or its part.
+    var key: String { url.path + (segment?.key ?? "") }
 }
 
 @MainActor
@@ -34,6 +38,9 @@ final class Player: ObservableObject {
     @Published private(set) var speakers: [SpeakerProfile] = []
     @Published private(set) var searching = false
     @Published var scrubbing = false
+    /// The rest of the queue in random order; off puts the original order back.
+    @Published private(set) var shuffled = false
+    private var originalOrder: [UUID] = []
     @Published var level: Bool {
         didSet { UserDefaults.standard.set(level, forKey: "level"); speakerChanged(resume: true) }
     }
@@ -142,14 +149,15 @@ final class Player: ObservableObject {
     func add(_ urls: [URL], playNow: Bool = false) {
         adding = true
         Task {
-            let files = await Task.detached { Media.expand(urls) }.value
-            guard !files.isEmpty else {
+            let entries = await Task.detached { Media.expand(urls) }.value
+            guard !entries.isEmpty else {
                 adding = false
                 message = "Здесь нет музыки. Подходят MP3, FLAC, M4A, WAV, AIFF, OGG, Opus и другие."
                 return
             }
-            // Tags of several files at once.
-            var probed: [(url: URL, info: TrackInfo)] = []
+            // Tags of several files at once (a CUE image is read once for all its tracks).
+            let files = Array(Set(entries.map(\.url)))
+            var tags: [URL: TrackInfo] = [:]
             await withTaskGroup(of: (URL, TrackInfo).self) { g in
                 var next = 0
                 func schedule() {
@@ -158,15 +166,24 @@ final class Player: ObservableObject {
                     g.addTask { (u, await Media.probe(u)) }
                 }
                 for _ in 0..<min(12, files.count) { schedule() }
-                for await r in g { probed.append(r); schedule() }
+                for await (u, i) in g { tags[u] = i; schedule() }
             }
-            var new = Media.ordered(probed).map { Item(url: $0.url, info: $0.info) }
+            var new = Media.ordered(entries.map { e in
+                Item(url: e.url, segment: e.segment,
+                     info: Media.info(for: e, file: tags[e.url] ?? TrackInfo(title: Media.title(fromFileName: e.url.lastPathComponent))))
+            })
             // One picture per album, found for all albums at once.
-            var firsts: [String: (URL, String)] = [:]
-            for it in new where firsts[it.albumKey] == nil { firsts[it.albumKey] = (it.url, it.info.album) }
+            var firsts: [String: (URL, String, String)] = [:]
+            for it in new where firsts[it.albumKey] == nil { firsts[it.albumKey] = (it.url, it.info.album, it.info.artist) }
             var covers: [String: URL] = [:]
             await withTaskGroup(of: (String, URL?).self) { g in
-                for (key, f) in firsts { g.addTask { (key, await Media.cover(for: f.0, album: f.1)) } }
+                for (key, f) in firsts {
+                    // From the files first; for an album without a picture, from iTunes / Deezer.
+                    g.addTask {
+                        if let local = await Media.cover(for: f.0, album: f.1) { return (key, local) }
+                        return (key, await Media.onlineCover(artist: f.2, album: f.1))
+                    }
+                }
                 for await (key, url) in g { if let url { covers[key] = url } }
             }
             for i in new.indices { new[i].cover = covers[new[i].albumKey] }
@@ -175,6 +192,7 @@ final class Player: ObservableObject {
             message = nil
             let idle = state == .idle || currentId == nil
             items.append(contentsOf: new)
+            if shuffled { originalOrder += new.map(\.id) }
             if playNow || idle, let first = new.first {
                 await startTrack(first.id)
             } else {
@@ -207,8 +225,26 @@ final class Player: ObservableObject {
         Task { await queueNext(generation) }
     }
 
+    /// Random order for what's after the current track; off: back to the order things were added in.
+    func toggleShuffle() {
+        let start = (currentIndex ?? -1) + 1
+        if !shuffled {
+            originalOrder = items.map(\.id)
+            if start < items.count { items[start...].shuffle() }
+            shuffled = true
+        } else {
+            let rank = Dictionary(uniqueKeysWithValues: originalOrder.enumerated().map { ($1, $0) })
+            items.sort { (rank[$0.id] ?? .max) < (rank[$1.id] ?? .max) }
+            shuffled = false
+        }
+        convertAhead()
+        Task { await queueNext(generation) }
+    }
+
     func clear() {
         stopPlayback()
+        shuffled = false
+        originalOrder = []
         for id in handed.keys { FileServer.shared.unpublish(path(id)) }
         handed = [:]
         prepared = [:]
@@ -311,7 +347,7 @@ final class Player: ObservableObject {
             let url: String, mime: String
             if let h = handed[id] {
                 (url, mime) = h
-            } else if Converter.shared.ready(item.url, info: item.info, sinks: sp.sinks, level: level) == nil,
+            } else if Converter.shared.ready(item.url, segment: item.segment, info: item.info, sinks: sp.sinks, level: level) == nil,
                       seconds < 1, !sp.supportsFLAC, sp.sinks.contains("audio/mpeg"),
                       let l = try await startLive(item, speaker: sp) {
                 // Not ready yet: start at once as a live stream, the proper file is made meanwhile.
@@ -350,7 +386,7 @@ final class Player: ObservableObject {
 
     private func startLive(_ item: Item, speaker sp: SpeakerProfile) async throws -> String? {
         guard let ip = localIP(toward: sp.ip), FileServer.shared.port > 0 else { throw DropError.noLocalIP }
-        guard let l = await Converter.shared.live(item.url, albumKey: item.albumKey, level: level, sampleRate: item.info.sampleRate) else { return nil }
+        guard let l = await Converter.shared.live(item.url, segment: item.segment, albumKey: item.albumKey, level: level, sampleRate: item.info.sampleRate) else { return nil }
         endLive()
         let p = "/l/\(item.id.uuidString).mp3"
         FileServer.shared.publishGrowing(l.file, mime: "audio/mpeg", at: p) { l.running }
@@ -389,10 +425,10 @@ final class Player: ObservableObject {
         guard let sp = speaker else { throw DropError.noSpeaker }
         guard let item = items.first(where: { $0.id == id }) else { throw DropError.unplayable("убран из очереди") }
         guard let ip = localIP(toward: sp.ip), FileServer.shared.port > 0 else { throw DropError.noLocalIP }
-        let quick = Converter.shared.ready(item.url, info: item.info, sinks: sp.sinks, level: level)
+        let quick = Converter.shared.ready(item.url, segment: item.segment, info: item.info, sinks: sp.sinks, level: level)
         if quick == nil { setStatus(id, .converting) }
         do {
-            let p = try await Converter.shared.prepare(item.url, info: item.info, albumKey: item.albumKey, sinks: sp.sinks, level: level)
+            let p = try await Converter.shared.prepare(item.url, segment: item.segment, info: item.info, albumKey: item.albumKey, sinks: sp.sinks, level: level)
             let path = path(id) + "." + p.file.pathExtension.lowercased()
             FileServer.shared.publish(p.file, mime: p.mime, at: path)
             let h = ("http://\(ip):\(FileServer.shared.port)\(path)", p.mime)
@@ -415,8 +451,10 @@ final class Player: ObservableObject {
 
     private func loadSpectrum(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
-        let file = prepared[id] ?? item.url
-        Task { await SpectrumStore.shared.load(id, source: item.url, file: file) }
+        // A CUE track: only its own prepared file has the right music.
+        let file = prepared[id] ?? (item.segment == nil ? item.url : nil)
+        Task { await SpectrumStore.shared.load(id, source: item.url, key: item.key, file: file) }
+        Task { await LyricsStore.shared.load(item) }
     }
 
     /// Prepares the queue from the current item on: first the loudness of every track (so the
@@ -429,7 +467,7 @@ final class Player: ObservableObject {
         let level = self.level
         convertTask = Task { [weak self] in
             if level, Converter.target(for: sp.sinks) == .aac {
-                let toMeasure = ahead.prefix(40).filter { Converter.shared.ready($0.url, info: $0.info, sinks: sp.sinks, level: level) == nil }
+                let toMeasure = ahead.prefix(40).filter { $0.segment == nil && Converter.shared.ready($0.url, info: $0.info, sinks: sp.sinks, level: level) == nil }
                 await withTaskGroup(of: Void.self) { g in
                     var it = toMeasure.makeIterator()
                     for _ in 0..<8 { if let x = it.next() { g.addTask { await Converter.shared.measure(x.url, albumKey: x.albumKey) } } }

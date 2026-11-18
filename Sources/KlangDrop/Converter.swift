@@ -52,12 +52,20 @@ actor Converter {
         (sinks.contains("audio/flac") || sinks.contains("audio/x-flac")) && Tools.ffmpeg != nil ? .flac : .aac
     }
 
-    /// Cache file for a source: changes when the file, the target or levelling changes.
-    static func cacheFile(for src: URL, target: Target, level: Bool) -> URL {
+    /// ffmpeg input options for a part of a file (before -i).
+    static func cut(_ seg: Segment?) -> [String] {
+        guard let seg else { return [] }
+        var a = ["-ss", String(format: "%.3f", seg.start)]
+        if let end = seg.end { a += ["-t", String(format: "%.3f", end - seg.start)] }
+        return a
+    }
+
+    /// Cache file for a source: changes when the file, the part, the target or levelling changes.
+    static func cacheFile(for src: URL, segment: Segment? = nil, target: Target, level: Bool) -> URL {
         let a = try? FileManager.default.attributesOfItem(atPath: src.path)
         let size = (a?[.size] as? NSNumber)?.int64Value ?? 0
         let mtime = (a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let key = Media.hash("\(src.path)|\(size)|\(mtime)|\(target.rawValue)|\(level && target == .aac)")
+        let key = Media.hash("\(src.path)\(segment?.key ?? "")|\(size)|\(mtime)|\(target.rawValue)|\(level && target == .aac)")
         return Media.cacheDir.appendingPathComponent(key + (target == .aac ? ".m4a" : ".flac"))
     }
 
@@ -66,23 +74,23 @@ actor Converter {
     }
 
     /// Ready without any work: played as it is, or converted before.
-    nonisolated func ready(_ src: URL, info: TrackInfo, sinks: [String], level: Bool) -> Prepared? {
-        if let mime = Self.nativeMime(codec: info.codec, ext: src.pathExtension, sinks: sinks) { return Prepared(file: src, mime: mime) }
+    nonisolated func ready(_ src: URL, segment: Segment? = nil, info: TrackInfo, sinks: [String], level: Bool) -> Prepared? {
+        if segment == nil, let mime = Self.nativeMime(codec: info.codec, ext: src.pathExtension, sinks: sinks) { return Prepared(file: src, mime: mime) }
         let t = Self.target(for: sinks)
-        let out = Self.cacheFile(for: src, target: t, level: level)
+        let out = Self.cacheFile(for: src, segment: segment, target: t, level: level)
         return FileManager.default.fileExists(atPath: out.path) ? Prepared(file: out, mime: Self.mime(t, sinks)) : nil
     }
 
-    func prepare(_ src: URL, info: TrackInfo, albumKey: String, sinks: [String], level: Bool) async throws -> Prepared {
-        if let p = ready(src, info: info, sinks: sinks, level: level) { return p }
+    func prepare(_ src: URL, segment: Segment? = nil, info: TrackInfo, albumKey: String, sinks: [String], level: Bool) async throws -> Prepared {
+        if let p = ready(src, segment: segment, info: info, sinks: sinks, level: level) { return p }
         let target = Self.target(for: sinks)
-        let out = Self.cacheFile(for: src, target: target, level: level)
+        let out = Self.cacheFile(for: src, segment: segment, target: target, level: level)
         let mime = Self.mime(target, sinks)
         if let t = running[out.path] { return try await t.value }
         let task = Task { () throws -> Prepared in
             switch target {
-            case .flac: try await Self.toFLAC(src, out)
-            case .aac: try await self.toAAC(src, out, info: info, albumKey: albumKey, level: level)
+            case .flac: try await Self.toFLAC(src, segment, out)
+            case .aac: try await self.toAAC(src, segment, out, info: info, albumKey: albumKey, level: level)
             }
             return Prepared(file: out, mime: mime)
         }
@@ -93,14 +101,17 @@ actor Converter {
 
     // MARK: Loudness
 
-    /// Measures a file's loudness once (any format Core Audio reads) and files it under its album.
+    /// Measures a track's loudness once (any format Core Audio reads) and files it under its album.
+    /// A part of a file is measured from its decoded copy only.
     @discardableResult
-    func measure(_ src: URL, albumKey: String, decoded: URL? = nil) async -> Loudness.Result? {
-        if let r = measured[src.path] { return r }
+    func measure(_ src: URL, segment: Segment? = nil, albumKey: String, decoded: URL? = nil) async -> Loudness.Result? {
+        let key = src.path + (segment?.key ?? "")
+        if let r = measured[key] { return r }
+        guard segment == nil || decoded != nil else { return nil }
         let file = decoded ?? src
         guard let r = try? await Task.detached(priority: .userInitiated, operation: { try Loudness.measure(file) }).value else { return nil }
-        measured[src.path] = r
-        albums[albumKey, default: [:]][src.path] = r.lufs
+        measured[key] = r
+        albums[albumKey, default: [:]][key] = r.lufs
         return r
     }
 
@@ -111,34 +122,35 @@ actor Converter {
 
     // MARK: Conversion
 
-    private static func toFLAC(_ src: URL, _ out: URL) async throws {
+    private static func toFLAC(_ src: URL, _ seg: Segment?, _ out: URL) async throws {
         guard let ffmpeg = Tools.ffmpeg else { throw DropError.unplayable("нет ffmpeg") }
         let part = out.appendingPathExtension("part.flac")
         defer { try? FileManager.default.removeItem(at: part) }
-        guard await run(ffmpeg, ["-v", "error", "-y", "-i", src.path, "-map", "0:a:0", "-c:a", "flac", part.path]) else {
+        guard await run(ffmpeg, ["-v", "error", "-y"] + cut(seg) + ["-i", src.path, "-map", "0:a:0", "-c:a", "flac", part.path]) else {
             throw DropError.unplayable(src.lastPathComponent)
         }
         try FileManager.default.moveItem(at: part, to: out)
     }
 
-    private func toAAC(_ src: URL, _ out: URL, info: TrackInfo, albumKey: String, level: Bool) async throws {
+    private func toAAC(_ src: URL, _ seg: Segment?, _ out: URL, info: TrackInfo, albumKey: String, level: Bool) async throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("klangdrop-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tmp) }
 
-        // Core Audio reads FLAC, WAV, AIFF, ALAC, MP3, AAC; anything else is decoded by ffmpeg first.
+        // Core Audio reads FLAC, WAV, AIFF, ALAC, MP3, AAC; anything else (and a part of a file)
+        // is decoded by ffmpeg first.
         var input = src
-        if (try? AVAudioFile(forReading: src)) == nil {
+        if seg != nil || (try? AVAudioFile(forReading: src)) == nil {
             guard let ffmpeg = Tools.ffmpeg else { throw DropError.unplayable("\(src.lastPathComponent): нужен ffmpeg (brew install ffmpeg)") }
             let wav = tmp.appendingPathComponent("decoded.wav")
-            guard await run(ffmpeg, ["-v", "error", "-y", "-i", src.path, "-map", "0:a:0", "-c:a", "pcm_f32le", wav.path]) else {
+            guard await run(ffmpeg, ["-v", "error", "-y"] + Self.cut(seg) + ["-i", src.path, "-map", "0:a:0", "-c:a", "pcm_f32le", wav.path]) else {
                 throw DropError.unplayable(src.lastPathComponent)
             }
             input = wav
         }
 
-        if level, let r = await measure(src, albumKey: albumKey, decoded: input == src ? nil : input) {
+        if level, let r = await measure(src, segment: seg, albumKey: albumKey, decoded: input == src ? nil : input) {
             let g = gain(r, albumKey: albumKey)
             let leveled = tmp.appendingPathComponent("leveled.wav")
             let from = input
@@ -167,17 +179,17 @@ actor Converter {
 
     /// Starts an MP3 320 stream of the file at once: ffmpeg writes it into a file that is sent
     /// to the speaker as it grows (a 5-minute track is written whole in about a second and a half).
-    func live(_ src: URL, albumKey: String, level: Bool, sampleRate: Int?) async -> LiveFile? {
+    func live(_ src: URL, segment: Segment? = nil, albumKey: String, level: Bool, sampleRate: Int?) async -> LiveFile? {
         guard let ffmpeg = Tools.ffmpeg else { return nil }
         var filter: [String] = []
-        if level, let r = await measure(src, albumKey: albumKey) {
+        if level, let r = await measure(src, segment: segment, albumKey: albumKey) {
             let g = gain(r, albumKey: albumKey)
             if abs(g) >= 0.5 { filter = ["-af", String(format: "volume=%.2fdB", g)] }
         }
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("klangdrop-live-\(UUID().uuidString).mp3")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
-        p.arguments = ["-v", "error", "-y", "-i", src.path, "-map", "0:a:0"] + filter +
+        p.arguments = ["-v", "error", "-y"] + Self.cut(segment) + ["-i", src.path, "-map", "0:a:0"] + filter +
             ["-c:a", "libmp3lame", "-b:a", "320k", "-ar", (sampleRate ?? 44_100) % 44_100 == 0 ? "44100" : "48000",
              "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", out.path]
         p.standardOutput = FileHandle.nullDevice

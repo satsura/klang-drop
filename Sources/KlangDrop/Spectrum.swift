@@ -108,11 +108,11 @@ final class SpectrumStore: ObservableObject {
     private var working = Set<String>()
 
     /// `file`: something Core Audio reads with the same music (the source, or what was made of it).
-    func load(_ id: UUID, source: URL, file: URL?) async {
+    func load(_ id: UUID, source: URL, key itemKey: String, file: URL?) async {
         if itemId != id { itemId = id; levels = [] }
         guard levels.isEmpty else { return }
         let a = try? FileManager.default.attributesOfItem(atPath: source.path)
-        let key = Media.hash("\(source.path)|\((a?[.size] as? NSNumber)?.int64Value ?? 0)|spectrum\(Spectrum.bands)")
+        let key = Media.hash("\(itemKey)|\((a?[.size] as? NSNumber)?.int64Value ?? 0)|spectrum\(Spectrum.bands)")
         let cached = Media.cacheDir.appendingPathComponent("spectrum-" + key + ".bin")
         if let data = try? Data(contentsOf: cached), !data.isEmpty { levels = [UInt8](data); return }
         guard let file, working.insert(key).inserted else { return }

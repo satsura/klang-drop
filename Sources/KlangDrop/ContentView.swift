@@ -4,6 +4,7 @@ struct ContentView: View {
     @ObservedObject private var player = Player.shared
     @ObservedObject private var artwork = Artwork.shared
     @State private var targeted = false
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let art = player.current?.cover.flatMap { artwork.cache[$0] }
@@ -43,6 +44,8 @@ struct ContentView: View {
             player.add(urls.filter(\.isFileURL))
             return true
         } isTargeted: { targeted = $0 }
+        .background(WindowReader { Windows.main = $0 })
+        .onAppear { Windows.openMain = { openWindow(id: "main") } }
     }
 }
 
@@ -103,7 +106,9 @@ struct TopBar: View {
                 ProgressView().controlSize(.small).tint(.white)
             }
             SpeakerChip(accent: accent)
-            GlassIcon(symbol: "plus", help: "Добавить файлы или папку") { AppDelegate.openPanel() }
+            GlassIcon(symbol: "plus", help: "Добавить файлы или папку (⌘O)") { AppDelegate.openPanel() }
+            GlassIcon(symbol: "tv", help: "Сцена на весь экран: на телевизор или второй монитор (⌘⇧F)") { Stage.shared.toggle() }
+            GlassIcon(symbol: "rectangle.bottomhalf.inset.filled", help: "Свернуть в карточку (⌘⇧M)") { Windows.collapse() }
             GlassIcon(symbol: "trash", help: "Очистить очередь") { withAnimation { player.clear() } }
                 .disabled(player.items.isEmpty).opacity(player.items.isEmpty ? 0.4 : 1)
         }
@@ -359,11 +364,16 @@ struct ProgressBar: View {
 
 struct Controls: View {
     @ObservedObject private var player = Player.shared
+    @AppStorage("pane") private var pane = "queue"
     let accent: Color
     let size: CGFloat
 
     var body: some View {
         HStack(spacing: 30 * size) {
+            RoundIcon(symbol: "shuffle", size: 14 * size) { player.toggleShuffle() }
+                .foregroundStyle(player.shuffled ? accent : .white)
+                .opacity(player.shuffled ? 1 : 0.6)
+                .help(player.shuffled ? "Случайный порядок: вкл. (⌘⇧S)" : "Случайный порядок (⌘⇧S)")
             RoundIcon(symbol: "backward.fill", size: 20 * size) { player.previous() }
             Button { player.togglePlay() } label: {
                 ZStack {
@@ -383,6 +393,10 @@ struct Controls: View {
             .buttonStyle(PressStyle(scale: 0.9))
             .help("Играть / пауза (пробел)")
             RoundIcon(symbol: "forward.fill", size: 20 * size) { player.next() }
+            RoundIcon(symbol: "quote.bubble", size: 14 * size) { pane = pane == "lyrics" ? "queue" : "lyrics" }
+                .foregroundStyle(pane == "lyrics" ? accent : .white)
+                .opacity(pane == "lyrics" ? 1 : 0.6)
+                .help("Текст песни (⌘L)")
         }
         .disabled(player.items.isEmpty)
         .opacity(player.items.isEmpty ? 0.5 : 1)
@@ -507,17 +521,24 @@ struct QueuePanel: View {
     @ObservedObject private var artwork = Artwork.shared
     let accent: Color
     @State private var selection = Set<UUID>()
+    @AppStorage("pane") private var pane = "queue"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Очередь").font(.system(size: 17, weight: .bold))
-                Text("\(player.items.count) \(tracksWord(player.items.count)) · \(minutes(player.totalDuration))")
-                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
+            HStack(spacing: 10) {
+                PaneTabs(selection: $pane, accent: accent)
+                if pane == "queue" {
+                    Text("\(player.items.count) \(tracksWord(player.items.count)) · \(minutes(player.totalDuration))")
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
+                        .transition(.opacity)
+                }
                 Spacer()
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 18).padding(.top, 16).padding(.bottom, 8)
+            .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
+            if pane == "lyrics" {
+                LyricsPane(accent: accent)
+            } else {
             ScrollViewReader { proxy in
                 List(selection: $selection) {
                     ForEach(Array(player.items.enumerated()), id: \.element.id) { i, item in
@@ -549,7 +570,9 @@ struct QueuePanel: View {
                     if let id { withAnimation(.easeInOut(duration: 0.4)) { proxy.scrollTo(id, anchor: .center) } }
                 }
             }
+            }
         }
+        .animation(.easeInOut(duration: 0.25), value: pane)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.black.opacity(0.28)))
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial).opacity(0.5))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.08)))
@@ -777,5 +800,46 @@ struct RowHoverStyle: ButtonStyle {
                 .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(configuration.isPressed ? 0.14 : hover ? 0.07 : 0)))
                 .onHover { hover = $0 }
         }
+    }
+}
+
+/// "Очередь | Текст": the switch above the queue panel.
+struct PaneTabs: View {
+    @Binding var selection: String
+    let accent: Color
+    @Namespace private var ns
+    @ObservedObject private var lyrics = LyricsStore.shared
+    @ObservedObject private var player = Player.shared
+
+    var body: some View {
+        HStack(spacing: 2) {
+            tab("queue", "Очередь", "list.bullet")
+            tab("lyrics", "Текст", "quote.bubble")
+        }
+        .padding(3)
+        .background(Capsule().fill(.white.opacity(0.08)))
+    }
+
+    private func tab(_ id: String, _ title: String, _ icon: String) -> some View {
+        let on = selection == id
+        return Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { selection = id }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: on ? .bold : .medium))
+                // A dot when the playing track has timed lyrics.
+                if id == "lyrics", lyrics.lyrics(player.currentId)?.isSynced == true {
+                    Circle().fill(accent).frame(width: 5, height: 5)
+                }
+            }
+            .foregroundStyle(on ? .black : .white.opacity(0.75))
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background {
+                if on { Capsule().fill(.white).matchedGeometryEffect(id: "tab", in: ns) }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
