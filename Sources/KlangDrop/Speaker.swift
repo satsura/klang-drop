@@ -84,7 +84,7 @@ final class Speaker {
         r.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         r.setValue("\"\(ns)#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         r.httpBody = Data(body.utf8)
-        let (data, resp) = try await session.data(for: r)
+        let (data, resp) = try await fetch(r)
         let s = String(decoding: data, as: UTF8.self)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             let code = xmlValue(s, "errorCode") ?? "?"
@@ -92,6 +92,15 @@ final class Speaker {
             throw DropError.speaker("\(action): \(code) \(desc)")
         }
         return s
+    }
+
+    /// A speaker may close a kept-alive connection just as it's reused: then once more.
+    private func fetch(_ r: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: r)
+        } catch let e as URLError where e.code == .networkConnectionLost {
+            return try await session.data(for: r)
+        }
     }
 
     func setURI(_ url: String, meta: String) async throws {
@@ -169,7 +178,7 @@ final class Speaker {
         guard let p = profile, p.kind == .frontier else { throw DropError.noSpeaker }
         var u = "http://\(p.ip)/fsapi/\(op)/\(node)\(extra)?pin=1234\(query)"
         if let value { u += "&value=\(value)" }
-        let (data, _) = try await session.data(from: URL(string: u)!)
+        let (data, _) = try await fetch(URLRequest(url: URL(string: u)!))
         let s = String(decoding: data, as: UTF8.self)
         guard xmlValue(s, "status") == "FS_OK" else { throw DropError.speaker("\(node): \(xmlValue(s, "status") ?? "?")") }
         return s

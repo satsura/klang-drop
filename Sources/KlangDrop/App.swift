@@ -24,6 +24,7 @@ struct KlangDropApp: App {
                 Divider()
                 Button("Громче") { Player.shared.nudgeVolume(+1) }.keyboardShortcut(.upArrow, modifiers: .command)
                 Button("Тише") { Player.shared.nudgeVolume(-1) }.keyboardShortcut(.downArrow, modifiers: .command)
+                Button("Очистить очередь") { Player.shared.clear() }.keyboardShortcut(.delete, modifiers: .command)
                 Divider()
                 Button("Случайный порядок") { Player.shared.toggleShuffle() }.keyboardShortcut("s", modifiers: [.command, .shift])
                 Button("Текст песни") {

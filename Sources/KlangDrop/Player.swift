@@ -3,7 +3,13 @@ import Foundation
 
 /// A dropped file in the queue.
 struct Item: Identifiable, Equatable {
-    enum Status: Equatable { case waiting, converting, ready, failed(String) }
+    enum Status: Equatable {
+        case waiting
+        /// Being prepared, 0…1.
+        case converting(Double)
+        case ready
+        case failed(String)
+    }
     let id = UUID()
     let url: URL
     /// A track of a CUE image: this part of the file.
@@ -38,6 +44,8 @@ final class Player: ObservableObject {
     @Published private(set) var speakers: [SpeakerProfile] = []
     @Published private(set) var searching = false
     @Published var scrubbing = false
+    /// The current track waits for its file (not a live start): the play button shows how far it is.
+    @Published private(set) var waitingForFile = false
     /// The rest of the queue in random order; off puts the original order back.
     @Published private(set) var shuffled = false
     private var originalOrder: [UUID] = []
@@ -51,6 +59,8 @@ final class Player: ObservableObject {
     private var prepared: [UUID: URL] = [:]
     /// The track that started as a live stream, while it plays.
     private var live: (id: UUID, file: LiveFile, url: String)?
+    /// The track about to start as a live stream (so the queue puts its own file after the next one).
+    private var goingLive: UUID?
     private var generation = 0
     private var convertTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -61,6 +71,12 @@ final class Player: ObservableObject {
     private var activity: NSObjectProtocol?
 
     var current: Item? { items.first { $0.id == currentId } }
+
+    /// How far the current track's file is while it's being waited for; nil: unknown (a spinner).
+    var loadProgress: Double? {
+        guard waitingForFile, case .converting(let p)? = current?.status, p > 0 else { return nil }
+        return p
+    }
     var currentIndex: Int? { items.firstIndex { $0.id == currentId } }
     var totalDuration: Double { items.reduce(0) { $0 + $1.info.duration } }
 
@@ -295,7 +311,13 @@ final class Player: ObservableObject {
     func seek(to seconds: Double) {
         position = seconds
         lastPosition = seconds
-        guard state == .playing || state == .paused else { return }
+        guard state == .playing || state == .paused, let id = currentId else { return }
+        // A track that started as a live stream: the speaker can't seek in it. Start it again
+        // from that second with its proper file (ready by now, or the button shows how far it is).
+        if live?.id == id {
+            Task { await startTrack(id, at: seconds) }
+            return
+        }
         Task { do { try await Speaker.shared.seek(seconds) } catch { show(error) } }
     }
 
@@ -305,7 +327,7 @@ final class Player: ObservableObject {
         volumeTask = Task {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
-            try? await Speaker.shared.setVolume(Int(v.rounded()))
+            do { try await Speaker.shared.setVolume(Int(v.rounded())) } catch { show(error) }
         }
     }
 
@@ -316,11 +338,22 @@ final class Player: ObservableObject {
 
     private func readVolume() async {
         guard speaker != nil else { return }
-        if let m = try? await Speaker.shared.maxVolume() { maxVolume = Double(m) }
-        if let v = try? await Speaker.shared.volume() { volume = Double(v) }
+        do {
+            maxVolume = Double(try await Speaker.shared.maxVolume())
+            volume = Double(try await Speaker.shared.volume())
+        } catch {
+            log("volume: \(error.localizedDescription)")
+        }
     }
 
     private func show(_ error: Error) {
+        // 716: the speaker couldn't fetch the file from this Mac, nearly always because macOS
+        // doesn't let the app on the local network (asked again after the app changed).
+        if case DropError.speaker(let text) = error, text.contains("716") {
+            message = "Колонка не может забрать музыку с этого Mac. Разреши Klang Drop доступ: Системные настройки → Конфиденциальность и безопасность → Локальная сеть"
+            log("error: \(text)")
+            return
+        }
         message = error.localizedDescription
         log("error: \(error.localizedDescription)")
     }
@@ -340,32 +373,61 @@ final class Player: ObservableObject {
         stoppedPolls = 0
         message = nil
         if live?.id != id { endLive() }
-        convertAhead()
+        // Not ready yet: start at once as a live stream, the proper file is made meanwhile.
+        let sp = speaker
+        let canLive = sp.map { sp in
+            handed[id] == nil && Tools.ffmpeg != nil && seconds < 1 && !sp.supportsFLAC && sp.sinks.contains("audio/mpeg")
+                && Converter.shared.ready(item.url, segment: item.segment, info: item.info, sinks: sp.sinks, level: level) == nil
+        } ?? false
+        goingLive = canLive ? id : nil
+        // A live start reads the start of the file first: the queue's copies from the network
+        // would take the bandwidth it needs, so they begin once it plays.
+        if !canLive { convertAhead() }
         loadSpectrum(id)
         do {
-            guard let sp = speaker else { throw DropError.noSpeaker }
+            guard let sp else { throw DropError.noSpeaker }
             let url: String, mime: String
             if let h = handed[id] {
                 (url, mime) = h
-            } else if Converter.shared.ready(item.url, segment: item.segment, info: item.info, sinks: sp.sinks, level: level) == nil,
-                      seconds < 1, !sp.supportsFLAC, sp.sinks.contains("audio/mpeg"),
-                      let l = try await startLive(item, speaker: sp) {
-                // Not ready yet: start at once as a live stream, the proper file is made meanwhile.
+            } else if canLive, let l = try await startLive(item, speaker: sp) {
                 (url, mime) = (l, "audio/mpeg")
+                convertAhead()
             } else {
+                if canLive { convertAhead() }
+                waitingForFile = true
+                defer { waitingForFile = false }
                 (url, mime) = try await hand(id)
             }
             guard gen == generation else { return }
             try await Speaker.shared.ensureReady()
             guard gen == generation else { return }
-            try await Speaker.shared.setURI(url, meta: didl(item, url: url, mime: mime))
+            do {
+                try await Speaker.shared.setURI(url, meta: didl(item, url: url, mime: mime))
+            } catch where url == live?.url {
+                // The speaker didn't take the live stream: play the proper file once it's ready
+                // (the button shows how far it is).
+                log("live refused: \(error.localizedDescription)")
+                endLive()
+                CopyGate.shared.open()
+                guard gen == generation else { return }
+                convertAhead()
+                waitingForFile = true
+                defer { waitingForFile = false }
+                let (fileURL, fileMime) = try await hand(id)
+                guard gen == generation else { return }
+                try await Speaker.shared.setURI(fileURL, meta: didl(item, url: fileURL, mime: fileMime))
+            }
             guard gen == generation else { return }
+            // Restarted from its proper file (after a seek): the live stream is done with.
+            if live?.id == id, url != live?.url { endLive() }
             try await Speaker.shared.play()
             if seconds > 2 {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if gen == generation { try? await Speaker.shared.seek(seconds) }
             }
             guard gen == generation else { return }
+            // Playing: the queue's copies from the network may go on.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { CopyGate.shared.open() }
             state = .playing
             position = seconds
             lastPollAt = Date()
@@ -386,7 +448,18 @@ final class Player: ObservableObject {
 
     private func startLive(_ item: Item, speaker sp: SpeakerProfile) async throws -> String? {
         guard let ip = localIP(toward: sp.ip), FileServer.shared.port > 0 else { throw DropError.noLocalIP }
-        guard let l = await Converter.shared.live(item.url, segment: item.segment, albumKey: item.albumKey, level: level, sampleRate: item.info.sampleRate) else { return nil }
+        // The network to the NAS is the live stream's alone while it starts.
+        CopyGate.shared.hold(for: 8)
+        guard let l = await Converter.shared.live(item.url, segment: item.segment, albumKey: item.albumKey, level: level, sampleRate: item.info.sampleRate) else {
+            CopyGate.shared.open()
+            return nil
+        }
+        // The speaker gives up on a link with nothing behind it: wait for the first data (up to 5 s).
+        for _ in 0..<50 {
+            let size = (try? FileManager.default.attributesOfItem(atPath: l.file.path)[.size] as? NSNumber)?.intValue ?? 0
+            if size >= 64_000 || !l.running { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
         endLive()
         let p = "/l/\(item.id.uuidString).mp3"
         FileServer.shared.publishGrowing(l.file, mime: "audio/mpeg", at: p) { l.running }
@@ -420,15 +493,24 @@ final class Player: ObservableObject {
     }
 
     /// Prepares an item (if it isn't yet) and publishes it on the file server.
-    private func hand(_ id: UUID) async throws -> (String, String) {
+    private func hand(_ id: UUID, order: Int = 0) async throws -> (String, String) {
         if let h = handed[id] { return h }
         guard let sp = speaker else { throw DropError.noSpeaker }
         guard let item = items.first(where: { $0.id == id }) else { throw DropError.unplayable("убран из очереди") }
         guard let ip = localIP(toward: sp.ip), FileServer.shared.port > 0 else { throw DropError.noLocalIP }
         let quick = Converter.shared.ready(item.url, segment: item.segment, info: item.info, sinks: sp.sinks, level: level)
-        if quick == nil { setStatus(id, .converting) }
+        if quick == nil { setStatus(id, .converting(0)) }
         do {
-            let p = try await Converter.shared.prepare(item.url, segment: item.segment, info: item.info, albumKey: item.albumKey, sinks: sp.sinks, level: level)
+            let p = try await Converter.shared.prepare(item.url, segment: item.segment, info: item.info, albumKey: item.albumKey,
+                                                       sinks: sp.sinks, level: level, order: order) { [weak self] f in
+                // Whole percents only: the list isn't redrawn more often than that.
+                let pct = (f * 100).rounded(.down) / 100
+                Task { @MainActor in
+                    guard let self, let i = self.items.firstIndex(where: { $0.id == id }),
+                          case .converting(let old) = self.items[i].status, pct > old else { return }
+                    self.items[i].status = .converting(pct)
+                }
+            }
             let path = path(id) + "." + p.file.pathExtension.lowercased()
             FileServer.shared.publish(p.file, mime: p.mime, at: path)
             let h = ("http://\(ip):\(FileServer.shared.port)\(path)", p.mime)
@@ -451,8 +533,11 @@ final class Player: ObservableObject {
 
     private func loadSpectrum(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
-        // A CUE track: only its own prepared file has the right music.
-        let file = prepared[id] ?? (item.segment == nil ? item.url : nil)
+        // A CUE track: only its own prepared file has the right music. A file on the NAS: a local
+        // copy only (the live stream once written, or the prepared file), reading it whole over the
+        // network would hold up the start.
+        let liveDone = live.flatMap { $0.id == id && !$0.file.running ? $0.file.file : nil }
+        let file = prepared[id] ?? liveDone ?? (item.segment == nil && !Converter.isNetwork(item.url) ? item.url : nil)
         Task { await SpectrumStore.shared.load(id, source: item.url, key: item.key, file: file) }
         Task { await LyricsStore.shared.load(item) }
     }
@@ -462,12 +547,20 @@ final class Player: ObservableObject {
     private func convertAhead() {
         convertTask?.cancel()
         let start = currentIndex ?? 0
-        let ahead = Array(items.dropFirst(start).filter { handed[$0.id] == nil })
+        var ahead = Array(items.dropFirst(start).filter { handed[$0.id] == nil })
+        // The current track plays as a live stream: the next one is needed first, then the current
+        // one's own file (for seeking), then the rest.
+        if let cur = currentId, live?.id == cur || goingLive == cur, ahead.first?.id == cur, ahead.count > 1 { ahead.swapAt(0, 1) }
         guard !ahead.isEmpty, let sp = speaker else { return }
         let level = self.level
         convertTask = Task { [weak self] in
             if level, Converter.target(for: sp.sinks) == .aac {
-                let toMeasure = ahead.prefix(40).filter { $0.segment == nil && Converter.shared.ready($0.url, info: $0.info, sinks: sp.sinks, level: level) == nil }
+                // Not files on the network: read whole just to measure, they'd hold up the conversion
+                // (they're measured from their local copies as they're converted).
+                let toMeasure = ahead.prefix(40).filter {
+                    $0.segment == nil && !Converter.isNetwork($0.url)
+                        && Converter.shared.ready($0.url, info: $0.info, sinks: sp.sinks, level: level) == nil
+                }
                 await withTaskGroup(of: Void.self) { g in
                     var it = toMeasure.makeIterator()
                     for _ in 0..<8 { if let x = it.next() { g.addTask { await Converter.shared.measure(x.url, albumKey: x.albumKey) } } }
@@ -478,11 +571,11 @@ final class Player: ObservableObject {
                 }
             }
             await withTaskGroup(of: Void.self) { g in
-                var it = ahead.map(\.id).makeIterator()
-                for _ in 0..<3 { if let id = it.next() { g.addTask { _ = try? await self?.hand(id) } } }
+                var it = ahead.map(\.id).enumerated().makeIterator()
+                for _ in 0..<3 { if let (n, id) = it.next() { g.addTask { _ = try? await self?.hand(id, order: n) } } }
                 for await _ in g {
                     if Task.isCancelled { g.cancelAll(); return }
-                    if let id = it.next() { g.addTask { _ = try? await self?.hand(id) } }
+                    if let (n, id) = it.next() { g.addTask { _ = try? await self?.hand(id, order: n) } }
                 }
             }
         }
@@ -545,6 +638,11 @@ final class Player: ObservableObject {
             return
         }
         if info.duration > 0, abs(info.duration - duration) > 1 { duration = info.duration }
+        // The live stream has been written whole: the spectrum can come from it.
+        if let l = live, l.id == currentId, !l.file.running,
+           SpectrumStore.shared.itemId != l.id || SpectrumStore.shared.levels.isEmpty {
+            loadSpectrum(l.id)
+        }
         if !scrubbing {
             // The speaker reports whole seconds: steer the smooth clock towards it instead of jumping.
             let predicted = livePosition(at: now)

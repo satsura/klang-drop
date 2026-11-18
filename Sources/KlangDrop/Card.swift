@@ -7,6 +7,11 @@ import SwiftUI
 final class Card {
     static let shared = Card()
     static let size = NSSize(width: 420, height: 132)
+    /// How opaque the card is when the pointer isn't on it (0.2…1); on hover it's always solid.
+    static var opacity: Double {
+        get { UserDefaults.standard.object(forKey: "cardOpacity") as? Double ?? 1 }
+        set { UserDefaults.standard.set(min(1, max(0.2, newValue)), forKey: "cardOpacity") }
+    }
     private var panel: FloatingPanel?
     private(set) var visible = false
 
@@ -25,8 +30,14 @@ final class Card {
         }
         p.alphaValue = 0
         p.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.25; p.animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.25; p.animator().alphaValue = Self.opacity }
         visible = true
+    }
+
+    /// Solid while the pointer is on the card, see-through as set otherwise.
+    func setHover(_ on: Bool) {
+        guard let p = panel, visible else { return }
+        NSAnimationContext.runAnimationGroup { $0.duration = on ? 0.15 : 0.4; p.animator().alphaValue = on ? 1 : Self.opacity }
     }
 
     func hide() {
@@ -57,6 +68,8 @@ struct CardView: View {
     @ObservedObject private var artwork = Artwork.shared
     let window: () -> NSWindow?
     @State private var hover = false
+    @State private var opacityOpen = false
+    @AppStorage("cardOpacity") private var opacity = 1.0
 
     var body: some View {
         let item = player.current
@@ -92,7 +105,7 @@ struct CardView: View {
                             ZStack {
                                 Circle().fill(.white).frame(width: 36, height: 36)
                                 if player.state == .loading {
-                                    ProgressView().controlSize(.mini).tint(.black)
+                                    LoadingRing(progress: player.loadProgress, accent: accent, size: 28, showsText: false)
                                 } else {
                                     Image(systemName: player.state == .playing ? "pause.fill" : "play.fill")
                                         .font(.system(size: 15, weight: .bold)).foregroundStyle(.black)
@@ -113,12 +126,14 @@ struct CardView: View {
             .padding(16)
             // Unfold / close, on hover.
             HStack(spacing: 6) {
+                GlassIcon(symbol: "circle.lefthalf.filled", help: "Прозрачность карточки") { opacityOpen.toggle() }
+                    .popover(isPresented: $opacityOpen, arrowEdge: .bottom) { opacityControl }
                 GlassIcon(symbol: "arrow.up.left.and.arrow.down.right", help: "Развернуть окно") { Windows.expand() }
             }
             .scaleEffect(0.85)
             .padding(8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            .opacity(hover ? 1 : 0)
+            .opacity(hover || opacityOpen ? 1 : 0)
         }
         .frame(width: Card.size.width, height: Card.size.height)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
@@ -126,12 +141,52 @@ struct CardView: View {
         .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .modifier(WindowDrag(window: window))
         .onTapGesture(count: 2) { Windows.expand() }
-        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.15)) { hover = h }
+            if !opacityOpen { Card.shared.setHover(h) }
+        }
         .animation(.easeInOut(duration: 0.4), value: item?.id)
         .contextMenu {
             Button("Развернуть окно") { Windows.expand() }
+            Menu("Прозрачность") {
+                ForEach([100, 85, 70, 55, 40, 25], id: \.self) { pct in
+                    Button { setOpacity(Double(pct) / 100) } label: {
+                        if Int((opacity * 100).rounded()) == pct { Label("\(pct)%", systemImage: "checkmark") } else { Text("\(pct)%") }
+                    }
+                }
+            }
             Button("Сцена на весь экран") { Stage.shared.show() }
         }
+    }
+}
+
+extension CardView {
+    /// The slider in the popover: the card shows the setting while it's moved.
+    var opacityControl: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Прозрачность").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("\(Int((opacity * 100).rounded()))%").font(.system(size: 12).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "circle.dotted").foregroundStyle(.secondary)
+                Slider(value: Binding(get: { opacity }, set: { setOpacity($0, preview: true) }), in: 0.2...1)
+                Image(systemName: "circle.fill").foregroundStyle(.secondary)
+            }
+            Text("При наведении мыши карточка становится непрозрачной.")
+                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 250)
+        .onDisappear { Card.shared.setHover(hover) }
+    }
+
+    func setOpacity(_ v: Double, preview: Bool = false) {
+        Card.opacity = v
+        opacity = Card.opacity
+        // Moving the slider shows the card as it will be; a menu choice applies when the pointer leaves.
+        if preview { window()?.alphaValue = Card.opacity } else { Card.shared.setHover(hover) }
     }
 }
 

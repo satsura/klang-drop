@@ -380,7 +380,7 @@ struct Controls: View {
                     Circle().fill(.white).frame(width: 60 * size, height: 60 * size)
                         .shadow(color: accent.opacity(0.6), radius: player.state == .playing ? 16 : 6)
                     if player.state == .loading {
-                        ProgressView().controlSize(.small).tint(.black)
+                        LoadingRing(progress: player.loadProgress, accent: accent, size: 46 * size)
                     } else {
                         Image(systemName: player.state == .playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 24 * size, weight: .bold))
@@ -530,9 +530,14 @@ struct QueuePanel: View {
                 if pane == "queue" {
                     Text("\(player.items.count) \(tracksWord(player.items.count)) · \(minutes(player.totalDuration))")
                         .font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
                         .transition(.opacity)
                 }
-                Spacer()
+                Spacer(minLength: 6)
+                if pane == "queue" {
+                    ClearButton { withAnimation { player.clear() }; selection = [] }
+                        .transition(.opacity)
+                }
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
@@ -641,8 +646,13 @@ struct QueueRow: View {
 
     @ViewBuilder private var status: some View {
         switch item.status {
-        case .converting:
-            ProgressView().controlSize(.mini).tint(.white).help("Готовлю для колонки")
+        case .converting(let p):
+            HStack(spacing: 5) {
+                LoadingRing(progress: p > 0 ? p : nil, accent: accent, size: 16, dark: true, showsText: false)
+                if p > 0 { Text("\(Int(p * 100))%").font(.system(size: 11, weight: .semibold).monospacedDigit()) }
+            }
+            .foregroundStyle(.white.opacity(0.6))
+            .help("Готовлю для колонки")
         case .failed(let why):
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(why)
         case .waiting, .ready:
@@ -841,5 +851,64 @@ struct PaneTabs: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Progress around the play button while the track gets ready: a ring with percents when it's
+/// known how far the file is, a spinning arc otherwise.
+struct LoadingRing: View {
+    let progress: Double?
+    let accent: Color
+    let size: CGFloat
+    /// On a dark background (the queue); otherwise inside the white play button.
+    var dark = false
+    var showsText = true
+
+    var body: some View {
+        let width = max(2, size * 0.085)
+        let track = dark ? Color.white.opacity(0.15) : Color.black.opacity(0.1)
+        ZStack {
+            Circle().stroke(track, lineWidth: width)
+            if let p = progress {
+                Circle().trim(from: 0, to: max(0.02, p))
+                    .stroke(accent, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.3), value: p)
+                if showsText {
+                    Text("\(Int(p * 100))%")
+                        .font(.system(size: size * 0.3, weight: .bold).monospacedDigit())
+                        .foregroundStyle(dark ? .white : .black)
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.2), value: Int(p * 100))
+                }
+            } else {
+                TimelineView(.animation) { tl in
+                    let t = tl.date.timeIntervalSinceReferenceDate
+                    Circle().trim(from: 0, to: 0.28)
+                        .stroke(accent, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                        .rotationEffect(.degrees(t.truncatingRemainder(dividingBy: 1) * 360))
+                }
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// "Очистить": empties the queue (and stops the music).
+struct ClearButton: View {
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Label("Очистить", systemImage: "trash")
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 11).padding(.vertical, 6)
+                .background(Capsule().fill(.white.opacity(hover ? 0.16 : 0.08)))
+        }
+        .buttonStyle(PressStyle())
+        .foregroundStyle(.white.opacity(hover ? 1 : 0.75))
+        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .help("Очистить очередь (⌘⌫)")
     }
 }

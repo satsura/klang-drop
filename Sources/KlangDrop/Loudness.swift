@@ -11,7 +11,8 @@ enum Loudness {
     struct Result { let lufs: Double; let peak: Float; let gainDB: Double }
 
     /// Integrated loudness and sample peak of an audio file (any format Core Audio reads, e.g. FLAC).
-    static func measure(_ url: URL) throws -> Result {
+    /// `seconds`: only the start of the file (a quick estimate, for a track that starts right away).
+    static func measure(_ url: URL, seconds: Double? = nil) throws -> Result {
         let file = try AVAudioFile(forReading: url)
         let fmt = file.processingFormat            // float32, deinterleaved
         let fs = fmt.sampleRate
@@ -25,7 +26,8 @@ enum Loudness {
 
         let chunk: AVAudioFrameCount = 65_536
         guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else { throw DropError.unplayable("buffer") }
-        while file.framePosition < file.length {
+        let limit = seconds.map { AVAudioFramePosition($0 * fs) } ?? file.length
+        while file.framePosition < min(file.length, limit) {
             try file.read(into: buf, frameCount: chunk)
             let n = Int(buf.frameLength)
             guard n > 0, let data = buf.floatChannelData else { break }
