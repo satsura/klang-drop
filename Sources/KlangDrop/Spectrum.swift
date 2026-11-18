@@ -63,6 +63,9 @@ enum Spectrum {
             }
         }
 
+        // Samples still to drop before the next frame: at 176.4/192 kHz a step (1/30 s) is longer
+        // than the window, so it runs past what's in hand.
+        var skip = 0
         while file.framePosition < file.length {
             try file.read(into: buf)
             let count = Int(buf.frameLength)
@@ -73,9 +76,14 @@ enum Spectrum {
             var scale = 1 / Float(channels)
             vDSP_vsmul(mono, 1, &scale, &mono, 1, vDSP_Length(count))
             pending += mono
-            while pending.count >= n {
+            let dropped = min(skip, pending.count)
+            pending.removeFirst(dropped)
+            skip -= dropped
+            while skip == 0, pending.count >= n {
                 analyzeFrame()
-                pending.removeFirst(hop)
+                let drop = min(hop, pending.count)
+                pending.removeFirst(drop)
+                skip = hop - drop
             }
         }
         return normalize(db)

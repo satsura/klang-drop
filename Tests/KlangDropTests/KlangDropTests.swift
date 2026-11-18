@@ -352,3 +352,20 @@ final class LyricsTests: XCTestCase {
         XCTAssertEqual(Media.key("Simon & Garfunkel"), Media.key("Simon and Garfunkel"))
     }
 }
+
+final class SpectrumTests: XCTestCase {
+    /// Hi-res files (176.4 / 192 kHz): a step between frames longer than the analysis window.
+    func testHiResDoesNotCrash() async throws {
+        try XCTSkipIf(Tools.ffmpeg == nil, "needs ffmpeg")
+        for rate in [44_100, 96_000, 192_000] {
+            let u = FileManager.default.temporaryDirectory.appendingPathComponent("klangdrop-sr\(rate)-\(UUID().uuidString).flac")
+            defer { try? FileManager.default.removeItem(at: u) }
+            let ok = await KlangDrop.run(Tools.ffmpeg!, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=2:sample_rate=\(rate)",
+                                                         "-ac", "2", "-sample_fmt", "s32", u.path])
+            XCTAssertTrue(ok)
+            let levels = try Spectrum.analyze(u)
+            let frames = levels.count / Spectrum.bands
+            XCTAssertEqual(Double(frames), 2 * Spectrum.fps, accuracy: 6, "\(rate) Hz: 30 frames a second")
+        }
+    }
+}
