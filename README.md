@@ -1,13 +1,16 @@
-<img src="Icon/AppIcon.png" width="128" alt="">
+<img src="Icon/AppIcon.png" width="96" alt="Klang Drop icon">
 
 # Klang Drop
 
-Drop music files on the window and they play on a network speaker. That's it.
+**Native macOS drag-and-drop player for local music and network speakers.**
 
-A small macOS app for **Loewe klang** and other Frontier Silicon speakers, and standard UPnP/DLNA
-renderers such as Marantz/Denon (HEOS) receivers. The UI is in Russian.
+Drop audio files or folders onto the app to play them on Loewe klang, Frontier Silicon speakers or standard UPnP/DLNA renderers such as Marantz and Denon/HEOS. The app prepares compatible audio formats in the background.
 
-## What it does
+[Download releases](https://github.com/satsura/klang-drop/releases) · [Features](#features) · [Install](#install) · [Build and test](#build-and-test) · [Related project](https://github.com/satsura/klang-player)
+
+**Stack:** Swift 5.10, macOS 14+, Swift Package Manager, UPnP/DLNA, HTTP, optional FFmpeg. The UI is in Russian.
+
+## Features
 
 - **Drop and play.** Files or whole folders: on the window, on the Dock icon, or Finder's
   "Open With". Tracks line up by folder, disc and track number.
@@ -38,19 +41,24 @@ renderers such as Marantz/Denon (HEOS) receivers. The UI is in Russian.
 
 ## Install
 
-Download the DMG from [Releases](https://github.com/satsura/klang-drop/releases). The app is not
-notarized: on first launch right-click it and choose Open. Allow access to the local network when
-asked, or the speakers can't be found.
+Download the DMG from [Releases](https://github.com/satsura/klang-drop/releases). The app is not notarized. Review the source and only approve opening the app through macOS security settings if you trust the build. Allow local network access on first launch for speaker discovery.
 
-## Build
+## Build and test
+
+Requires Swift 5.10 and Xcode command line tools. The repository includes a Swift Package Manager test target.
 
 ```sh
 ./build.sh          # ~/Applications/Klang Drop.app
 swift test
-./release.sh 1.0.0  # universal DMG and a GitHub release
 ```
 
-## How it works
+For maintainers only, the release script runs tests, builds a universal DMG, tags the repository and publishes a GitHub release.
+
+```sh
+./release.sh <version>
+```
+
+## Architecture
 
 The speaker fetches the files from a small HTTP server in the app (port 47840) and is driven
 over UPnP AVTransport; Frontier Silicon speakers are woken and switched to network playback
@@ -59,6 +67,12 @@ the speaker's position, since the sound doesn't play on the Mac.
 
 Built on the core of [Klang Player](https://github.com/satsura/klang-player).
 
+## Compatibility and limitations
+
+- Transcoded audio is served from the Mac, so the Mac and app need to remain available during playback.
+- FFmpeg is optional for the formats listed above, but is required for the additional formats and instant start.
+- Speaker support depends on the device's advertised capabilities and network connectivity.
+
 ## License
 
-MIT
+[MIT](LICENSE)
